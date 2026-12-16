@@ -6,8 +6,8 @@ with `-V`.
 
 ## syslogd — the server
 
-Listen for UDP syslog messages and append them to a log file in RFC 5424
-format.
+Listen for UDP and TCP syslog messages and append them to a log file in
+RFC 5424 format.
 
 ```
 Usage: ./build/syslogd [-p port] [-l logfile] [-d] [-V]
@@ -15,7 +15,7 @@ Usage: ./build/syslogd [-p port] [-l logfile] [-d] [-V]
 
 | Option | Description | Default |
 | ------ | ----------- | ------- |
-| `-p <port>` | UDP port to listen on | `514` |
+| `-p <port>` | UDP/TCP port to listen on | `514` |
 | `-l <logfile>` | Path to the log file | `/var/log/custom_syslog.log` |
 | `-d` | Run as a daemon (foreground by default) | off |
 | `-V` | Print version and exit | — |
@@ -24,6 +24,8 @@ Notes:
 
 - Listening on the default port `514` requires root (`sudo`). Use a high port
   such as `5514` for testing.
+- The same configured port accepts both UDP datagrams and TCP connections.
+  TCP supports newline-delimited and RFC 6587 octet-counted framing.
 - In daemon mode the server writes its PID to
   `/var/run/custom_syslog.pid` and removes it on shutdown.
 - On startup the server unconditionally writes a status file
@@ -44,7 +46,7 @@ Flags take precedence where both are set. `SYSLOGD_*` variables for the server:
 
 | Variable | Description | Default |
 | -------- | ----------- | ------- |
-| `SYSLOGD_PORT` | UDP port to listen on | `514` |
+| `SYSLOGD_PORT` | UDP/TCP port to listen on | `514` |
 | `SYSLOGD_LOG_FILE` | Path to the log file | `/var/log/custom_syslog.log` |
 | `SYSLOGD_MAX_LOG_SIZE` | Rotation threshold in bytes | `5242880` (5 MB) |
 | `SYSLOGD_MAX_LOG_FILES` | Number of rotated history files kept | `5` |
@@ -91,23 +93,25 @@ Example (wrapped form of `<134>hello world`):
 
 ## syslogd_client — the test client
 
-Send a single syslog message over UDP.
+Send a single syslog message over UDP or TCP.
 
 ```
-Usage: ./build/syslogd_client [-p port] [-f facility] [-s severity] <server_ip> <message> [-V]
+Usage: ./build/syslogd_client [-p port] [-f facility] [-s severity] [-t] <server_ip> <message> [-V]
 ```
 
 | Option | Description | Default |
 | ------ | ----------- | ------- |
-| `-p <port>` | Destination UDP port | `514` |
+| `-p <port>` | Destination UDP/TCP port | `514` |
 | `-f <facility>` | Facility name (`kern`, `user`, `mail`, `daemon`, `auth`, `syslog`, `lpr`, `news`, `uucp`, `cron`, `authpriv`, `ftp`, `ntp`, `audit`, `alert`, `at`, `local0`…`local7`) | `user` |
 | `-s <severity>` | Severity name (`emergency`…`debug`) | `info` |
+| `-t` | Send over TCP (UDP is the default) | off |
 | `-V` | Print version and exit | — |
 
 Example:
 
 ```
 ./build/syslogd_client -p 5514 -f local0 -s info 127.0.0.1 "hello world"
+./build/syslogd_client -t -p 5514 -f local0 -s info 127.0.0.1 "hello TCP"
 ```
 
 The client builds a PRI from facility and severity (PRI = facility × 8 +

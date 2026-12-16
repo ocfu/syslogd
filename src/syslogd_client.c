@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <signal.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "version.h"
@@ -42,9 +44,10 @@ int main(int argc, char *argv[]) {
     int port = DEFAULT_PORT;
     int facility = 1; // user
     int severity = 6; // info
+    int use_tcp = 0;
 
     int opt;
-    while ((opt = getopt(argc, argv, "p:f:s:V")) != -1) {
+    while ((opt = getopt(argc, argv, "p:f:s:tV")) != -1) {
         switch (opt) {
             case 'V':
                 printf("syslogd_client %s\n", SYSLOGD_VERSION);
@@ -70,21 +73,24 @@ int main(int argc, char *argv[]) {
                 severity = s;
                 break;
             }
+            case 't':
+                use_tcp = 1;
+                break;
             default:
-                printf("Usage: %s [-p port] [-f facility] [-s severity] <server_ip> <message>\n", argv[0]);
+                printf("Usage: %s [-p port] [-f facility] [-s severity] [-t] <server_ip> <message>\n", argv[0]);
                 return 1;
         }
     }
 
     if (optind + 2 > argc) {
-        printf("Usage: %s [-p port] [-f facility] [-s severity] <server_ip> <message>\n", argv[0]);
+        printf("Usage: %s [-p port] [-f facility] [-s severity] [-t] <server_ip> <message>\n", argv[0]);
         return 1;
     }
 
     server_ip = argv[optind];
     message = argv[optind + 1];
 
-    int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+    int sockfd = socket(AF_INET, use_tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (sockfd < 0) {
         perror("socket");
         return 1;
@@ -104,16 +110,46 @@ int main(int argc, char *argv[]) {
     char syslog_msg[256];
     snprintf(syslog_msg, sizeof(syslog_msg), "<%d>%s", pri, message);
 
-    ssize_t sent = sendto(sockfd, syslog_msg, strlen(syslog_msg), 0,
-                          (struct sockaddr *)&server_addr, sizeof(server_addr));
-    if (sent < 0) {
-        perror("sendto");
-        close(sockfd);
-        return 1;
+    if (use_tcp) {
+        size_t length = strlen(syslog_msg);
+        if (length > sizeof(syslog_msg) - 2) {
+            length = sizeof(syslog_msg) - 2;
+        }
+        syslog_msg[length++] = '\n';
+        syslog_msg[length] = '\0';
+
+        signal(SIGPIPE, SIG_IGN);
+        if (connect(sockfd, (struct sockaddr *)&server_addr,
+                    sizeof(server_addr)) < 0) {
+            perror("connect");
+            close(sockfd);
+            return 1;
+        }
+
+        size_t sent = 0;
+        while (sent < length) {
+            ssize_t result = send(sockfd, syslog_msg + sent, length - sent, 0);
+            if (result <= 0) {
+                perror("send");
+                close(sockfd);
+                return 1;
+            }
+            sent += (size_t)result;
+        }
+    } else {
+        ssize_t sent = sendto(sockfd, syslog_msg, strlen(syslog_msg), 0,
+                              (struct sockaddr *)&server_addr,
+                              sizeof(server_addr));
+        if (sent < 0) {
+            perror("sendto");
+            close(sockfd);
+            return 1;
+        }
     }
 
-    printf("Sent syslog message to %s:%d (facility=%s, severity=%s)\n",
-           server_ip, port, facility_names[facility], severity_names[severity]);
+    printf("Sent syslog message over %s to %s:%d (facility=%s, severity=%s)\n",
+           use_tcp ? "TCP" : "UDP", server_ip, port,
+           facility_names[facility], severity_names[severity]);
     close(sockfd);
     return 0;
 }
