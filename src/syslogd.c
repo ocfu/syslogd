@@ -268,6 +268,22 @@ static void close_tcp_client(TcpClient *client) {
    client->nLength = 0;
 }
 
+static int has_incomplete_octet_frame(const TcpClient *client) {
+   if (client->nLength == 0
+       || !isdigit((unsigned char)client->szBuffer[0])) {
+      return 0;
+   }
+
+   size_t nPrefixLength = 0;
+   while (nPrefixLength < client->nLength
+          && isdigit((unsigned char)client->szBuffer[nPrefixLength])) {
+      nPrefixLength++;
+   }
+
+   return nPrefixLength == client->nLength
+          || client->szBuffer[nPrefixLength] == ' ';
+}
+
 static int process_tcp_buffer(TcpClient *client) {
    while (client->nLength > 0) {
       size_t nFrameStart = 0;
@@ -576,7 +592,8 @@ int main(int argc, char *argv[]) {
                close_tcp_client(&clients[nI]);
             }
          } else if (nReceived == 0) {
-            if (clients[nI].nLength > 0) {
+            if (clients[nI].nLength > 0
+                && !has_incomplete_octet_frame(&clients[nI])) {
                char message[BUFFER_SIZE];
                size_t nLength = clients[nI].nLength;
                if (nLength >= sizeof(message)) nLength = sizeof(message) - 1;
