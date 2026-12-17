@@ -1,21 +1,21 @@
 # Configurable Syslog Server
 
 A small, dependency-free syslog toolkit written in C17. It receives syslog
-messages over UDP, writes them to a log file in **RFC 5424** format (with
-automatic rotation and optional daemon mode), and ships with a test client
-and a web viewer for the log.
+messages over UDP and TCP, writes them to a log file in **RFC 5424** format
+(with automatic rotation and optional daemon mode), and ships with a test
+client and a web viewer for the log.
 
 The project builds three binaries, all sharing one version (`src/version.h`):
 
-- `syslogd` — the syslog server (UDP listener, RFC 5424 log writer, rotation,
-  daemon mode, status file).
-- `syslogd_client` — sends a test syslog message over UDP.
+- `syslogd` — the syslog server (UDP/TCP listener, RFC 5424 log writer,
+  rotation, daemon mode, status file).
+- `syslogd_client` — sends a test syslog message over UDP or TCP.
 - `syslogd_web` — web viewer on port 8090 (HTML table, JSON API, live
   Server-Sent-Events stream, demo page).
 
 ## Features
 
-- UDP syslog receiver with configurable port and log file (`-p`, `-l`)
+- UDP and TCP syslog receiver with configurable port and log file (`-p`, `-l`)
 - RFC 5424 log format: `<PRI>1 TIMESTAMP HOSTNAME APP-NAME PROCID MSGID SD MSG`.
   Complete RFC 5424 messages are passed through unchanged; simple `<PRI>msg`
   messages are wrapped with the receive time and short hostname.
@@ -61,7 +61,11 @@ Send a test message:
 
 ```
 ./build/syslogd_client -p 5514 -f local0 -s info 127.0.0.1 "hello world"
+./build/syslogd_client -t -p 5514 -f local0 -s info 127.0.0.1 "hello over TCP"
 ```
+
+The server listens for both transports on the configured port. TCP messages
+may be newline-delimited or RFC 6587 octet-counted.
 
 View the log in a browser:
 

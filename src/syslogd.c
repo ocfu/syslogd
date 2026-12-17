@@ -3,7 +3,7 @@
  * Configurable Syslog Server in C
  *
  * Options:
- *   -p <port>     UDP port to listen on (default 514)
+ *   -p <port>     UDP/TCP port to listen on (default 514)
  *   -l <logfile>  Path to log file (default /var/log/custom_syslog.log)
  *   -d            Run as daemon (default: run in foreground)
  *
@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,8 @@
 #include "version.h"
 
 #define BUFFER_SIZE 2048
+#define TCP_BUFFER_SIZE (BUFFER_SIZE * 2)
+#define MAX_TCP_CLIENTS 32
 #define PID_FILE "/var/run/custom_syslog.pid"
 #define STATUS_FILE "/var/run/custom_syslog.status"
 
@@ -51,6 +54,13 @@ char log_file[256] = DEFAULT_LOG_FILE;
 long long max_log_size = DEFAULT_MAX_LOG_SIZE;
 int max_log_files = DEFAULT_MAX_LOG_FILES;
 int run_as_daemon = 0;
+
+typedef struct {
+   int nFd;
+   struct sockaddr_in addr;
+   char szBuffer[TCP_BUFFER_SIZE];
+   size_t nLength;
+} TcpClient;
 
 void handle_signal(int sig) {
    (void)sig;
@@ -236,6 +246,102 @@ void parse_syslog_message(const char *msg, char *out_fac, char *out_sev, int *ou
    out_text[BUFFER_SIZE - 1] = '\0';
 }
 
+static void process_message(const char *message, const struct sockaddr_in *client) {
+   char fac[32], sev[32], text[BUFFER_SIZE];
+   int pri;
+
+   parse_syslog_message(message, fac, sev, &pri, text);
+   write_log(pri, text, message, client);
+
+   if (!run_as_daemon) {
+      printf("[%s:%d] %s.%s: %s\n",
+             inet_ntoa(client->sin_addr),
+             ntohs(client->sin_port),
+             fac, sev, text);
+      fflush(stdout);
+   }
+}
+
+static void close_tcp_client(TcpClient *client) {
+   close(client->nFd);
+   client->nFd = -1;
+   client->nLength = 0;
+}
+
+static int has_incomplete_octet_frame(const TcpClient *client) {
+   if (client->nLength == 0
+       || !isdigit((unsigned char)client->szBuffer[0])) {
+      return 0;
+   }
+
+   size_t nPrefixLength = 0;
+   while (nPrefixLength < client->nLength
+          && isdigit((unsigned char)client->szBuffer[nPrefixLength])) {
+      nPrefixLength++;
+   }
+
+   return nPrefixLength == client->nLength
+          || client->szBuffer[nPrefixLength] == ' ';
+}
+
+static int process_tcp_buffer(TcpClient *client) {
+   while (client->nLength > 0) {
+      size_t nFrameStart = 0;
+      size_t nFrameLength = 0;
+      size_t nConsumed = 0;
+      int bOctetCounted = 0;
+
+      if (isdigit((unsigned char)client->szBuffer[0])) {
+         size_t nPrefixLength = 0;
+         size_t nValue = 0;
+
+         while (nPrefixLength < client->nLength
+                && isdigit((unsigned char)client->szBuffer[nPrefixLength])) {
+            if (nValue > (BUFFER_SIZE - 1) / 10) return -1;
+            nValue = nValue * 10
+                     + (size_t)(client->szBuffer[nPrefixLength] - '0');
+            nPrefixLength++;
+         }
+
+         if (nPrefixLength == client->nLength) return 0;
+         if (client->szBuffer[nPrefixLength] == ' ') {
+            if (nValue == 0 || nValue >= BUFFER_SIZE) return -1;
+            bOctetCounted = 1;
+            nFrameStart = nPrefixLength + 1;
+            nFrameLength = nValue;
+            nConsumed = nFrameStart + nFrameLength;
+            if (client->nLength < nConsumed) return 0;
+         }
+      }
+
+      if (!bOctetCounted) {
+         char *newline = memchr(client->szBuffer, '\n', client->nLength);
+         if (!newline) {
+            if (client->nLength >= sizeof(client->szBuffer) - 1) return -1;
+            return 0;
+         }
+         nFrameLength = (size_t)(newline - client->szBuffer);
+         nConsumed = nFrameLength + 1;
+         if (nFrameLength > 0 && client->szBuffer[nFrameLength - 1] == '\r') {
+            nFrameLength--;
+         }
+      }
+
+      if (nFrameLength >= BUFFER_SIZE) return -1;
+
+      char message[BUFFER_SIZE];
+      memcpy(message, client->szBuffer + nFrameStart, nFrameLength);
+      message[nFrameLength] = '\0';
+      process_message(message, &client->addr);
+
+      memmove(client->szBuffer, client->szBuffer + nConsumed,
+              client->nLength - nConsumed);
+      client->nLength -= nConsumed;
+   }
+
+   return 0;
+}
+
 void daemonize(void) {
    pid_t pid = fork();
    if (pid < 0) exit(EXIT_FAILURE);
@@ -335,61 +441,180 @@ int main(int argc, char *argv[]) {
           SYSLOGD_VERSION, syslog_port, log_file, run_as_daemon ? "yes" : "no",
           max_log_size, max_log_files);
 
-   int sockfd;
-   struct sockaddr_in server_addr, client_addr;
+   int udp_fd = -1, tcp_fd = -1;
+   struct sockaddr_in server_addr;
    char buffer[BUFFER_SIZE];
-   socklen_t addr_len = sizeof(client_addr);
+   TcpClient clients[MAX_TCP_CLIENTS];
 
-   if ((sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
-      syslog(LOG_ERR, "Socket creation failed: %s", strerror(errno));
+   for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+      clients[nI].nFd = -1;
+      clients[nI].nLength = 0;
+   }
+
+   if ((udp_fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
+      syslog(LOG_ERR, "UDP socket creation failed: %s", strerror(errno));
       exit(EXIT_FAILURE);
    }
 
-   // Add this block to set a 1-second timeout
-   struct timeval tv;
-   tv.tv_sec = 1;
-   tv.tv_usec = 0;
-   setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+   if ((tcp_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) {
+      syslog(LOG_ERR, "TCP socket creation failed: %s", strerror(errno));
+      close(udp_fd);
+      exit(EXIT_FAILURE);
+   }
 
    memset(&server_addr, 0, sizeof(server_addr));
    server_addr.sin_family = AF_INET;
    server_addr.sin_addr.s_addr = INADDR_ANY;
    server_addr.sin_port = htons(syslog_port);
 
-   if (bind(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-      syslog(LOG_ERR, "Bind failed: %s", strerror(errno));
-      close(sockfd);
+   int nReuse = 1;
+   setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &nReuse, sizeof(nReuse));
+
+   if (bind(udp_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+      syslog(LOG_ERR, "UDP bind failed: %s", strerror(errno));
+      close(udp_fd);
+      close(tcp_fd);
+      exit(EXIT_FAILURE);
+   }
+
+   if (bind(tcp_fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
+      syslog(LOG_ERR, "TCP bind failed: %s", strerror(errno));
+      close(udp_fd);
+      close(tcp_fd);
+      exit(EXIT_FAILURE);
+   }
+
+   if (listen(tcp_fd, 16) < 0) {
+      syslog(LOG_ERR, "TCP listen failed: %s", strerror(errno));
+      close(udp_fd);
+      close(tcp_fd);
       exit(EXIT_FAILURE);
    }
 
    while (running) {
-      ssize_t len = recvfrom(sockfd, buffer, BUFFER_SIZE - 1, 0,
-                             (struct sockaddr *)&client_addr, &addr_len);
-      if (len < 0) {
-         if (errno == EINTR) continue;
-         syslog(LOG_ERR, "recvfrom failed: %s", strerror(errno));
-         continue;
+      struct pollfd fds[2 + MAX_TCP_CLIENTS];
+      int nClientPollIndex[MAX_TCP_CLIENTS];
+      int nFdCount = 0;
+
+      for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+         nClientPollIndex[nI] = -1;
       }
 
-      buffer[len] = '\0';
+      fds[nFdCount].fd = udp_fd;
+      fds[nFdCount].events = POLLIN;
+      fds[nFdCount++].revents = 0;
+      fds[nFdCount].fd = tcp_fd;
+      fds[nFdCount].events = POLLIN;
+      fds[nFdCount++].revents = 0;
 
-      char fac[32], sev[32], text[BUFFER_SIZE];
-      int pri;
-      parse_syslog_message(buffer, fac, sev, &pri, text);
+      for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+         if (clients[nI].nFd >= 0) {
+            nClientPollIndex[nI] = nFdCount;
+            fds[nFdCount].fd = clients[nI].nFd;
+            fds[nFdCount].events = POLLIN;
+            fds[nFdCount++].revents = 0;
+         }
+      }
 
-      write_log(pri, text, buffer, &client_addr);
+      int nReady = poll(fds, (nfds_t)nFdCount, 500);
+      if (nReady < 0) {
+         if (errno == EINTR) continue;
+         syslog(LOG_ERR, "poll failed: %s", strerror(errno));
+         break;
+      }
+      if (nReady == 0) continue;
 
-      if (!run_as_daemon) {  // Print to stdout in foreground mode
-         printf("[%s:%d] %s.%s: %s\n",
-                inet_ntoa(client_addr.sin_addr),
-                ntohs(client_addr.sin_port),
-                fac, sev, text);
-         fflush(stdout);
+      if (fds[0].revents & POLLIN) {
+         struct sockaddr_in client_addr;
+         socklen_t addr_len = sizeof(client_addr);
+         ssize_t len = recvfrom(udp_fd, buffer, BUFFER_SIZE - 1, 0,
+                                (struct sockaddr *)&client_addr, &addr_len);
+         if (len < 0) {
+            if (errno != EINTR) {
+               syslog(LOG_ERR, "UDP recvfrom failed: %s", strerror(errno));
+            }
+         } else {
+            buffer[len] = '\0';
+            process_message(buffer, &client_addr);
+         }
+      }
+
+      if (fds[1].revents & POLLIN) {
+         struct sockaddr_in client_addr;
+         socklen_t addr_len = sizeof(client_addr);
+         int nClientFd = accept(tcp_fd, (struct sockaddr *)&client_addr,
+                                &addr_len);
+         if (nClientFd >= 0) {
+            int nIndex = -1;
+            for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+               if (clients[nI].nFd < 0) {
+                  nIndex = nI;
+                  break;
+               }
+            }
+
+            if (nIndex < 0) {
+               close(nClientFd);
+               syslog(LOG_WARNING, "Too many TCP clients; connection rejected");
+            } else {
+               clients[nIndex].nFd = nClientFd;
+               clients[nIndex].addr = client_addr;
+               clients[nIndex].nLength = 0;
+            }
+         } else if (errno != EINTR) {
+            syslog(LOG_ERR, "TCP accept failed: %s", strerror(errno));
+         }
+      }
+
+      for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+         int nPollIndex = nClientPollIndex[nI];
+         if (nPollIndex < 0) continue;
+
+         struct pollfd *pFd = &fds[nPollIndex];
+         if (pFd->revents & POLLNVAL) {
+            close_tcp_client(&clients[nI]);
+            continue;
+         }
+         if (!(pFd->revents & (POLLIN | POLLHUP | POLLERR))) continue;
+
+         char input[BUFFER_SIZE];
+         ssize_t nReceived = recv(clients[nI].nFd, input, sizeof(input), 0);
+         if (nReceived > 0) {
+            if ((size_t)nReceived
+                > sizeof(clients[nI].szBuffer) - clients[nI].nLength) {
+               close_tcp_client(&clients[nI]);
+               continue;
+            }
+            memcpy(clients[nI].szBuffer + clients[nI].nLength, input,
+                   (size_t)nReceived);
+            clients[nI].nLength += (size_t)nReceived;
+            if (process_tcp_buffer(&clients[nI]) < 0) {
+               close_tcp_client(&clients[nI]);
+            }
+         } else if (nReceived == 0) {
+            if (clients[nI].nLength > 0
+                && !has_incomplete_octet_frame(&clients[nI])) {
+               char message[BUFFER_SIZE];
+               size_t nLength = clients[nI].nLength;
+               if (nLength >= sizeof(message)) nLength = sizeof(message) - 1;
+               memcpy(message, clients[nI].szBuffer, nLength);
+               if (nLength > 0 && message[nLength - 1] == '\r') nLength--;
+               message[nLength] = '\0';
+               process_message(message, &clients[nI].addr);
+            }
+            close_tcp_client(&clients[nI]);
+         } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            close_tcp_client(&clients[nI]);
+         }
       }
    }
 
    syslog(LOG_INFO, "Custom syslog server shutting down");
-   close(sockfd);
+   for (int nI = 0; nI < MAX_TCP_CLIENTS; nI++) {
+      if (clients[nI].nFd >= 0) close_tcp_client(&clients[nI]);
+   }
+   close(tcp_fd);
+   close(udp_fd);
    if (run_as_daemon) unlink(PID_FILE);
    unlink(STATUS_FILE);
    closelog();
