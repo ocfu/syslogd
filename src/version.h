@@ -2,6 +2,6 @@
 #define SYSLOGD_VERSION_H
 
 /* Single project version, shared by syslogd, syslogd_client and syslogd_web. */
-#define SYSLOGD_VERSION "0.0.8"
+#define SYSLOGD_VERSION "0.1.0"
 
 #endif /* SYSLOGD_VERSION_H */

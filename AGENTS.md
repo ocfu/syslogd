@@ -149,7 +149,7 @@ make clean
     via `/api/log` instead.
   - `GET /api/config` — `{"maxRows":N}`; N is the viewer entry cap the
     browser keeps (from `SYSLOGD_MAX_ENTRIES`, default 4000).
-  - `GET /api/version` — `{"name":"syslogd_web","version":"0.0.8"}`.
+  - `GET /api/version` — `{"name":"syslogd_web","version":"0.1.0"}`.
   - `GET /api/status` — reads the server status file and reports
     `online`/`offline` (liveness via `kill(pid,0)`; `EPERM` counts as online).
   - `/demo*` — same SPA/API with the demo logfile.
